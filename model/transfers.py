@@ -42,6 +42,8 @@ class TransferPlan:
     baseline_objective: float
     reason: str
     pairs: list[dict] = field(default_factory=list)
+    bank_before: int = 0                 # tenths
+    bank_after: int = 0                  # tenths, for the chosen option (never negative)
 
 
 def _bank_bonus(ft: int, t: int, roll_value: float) -> float:
@@ -57,7 +59,7 @@ def _net(obj: float, ft: int, t: int, params: ModelParams) -> float:
 
 
 def _pair_moves(out_ids, in_ids, players: pd.DataFrame, xp: pd.DataFrame,
-                weights: dict[int, float]) -> list[dict]:
+                weights: dict[int, float], sell_price: dict[int, int] | None = None) -> list[dict]:
     pl = players.set_index("id")
     outs = sorted(out_ids, key=lambda i: (pl.at[i, "position"], -pl.at[i, "now_cost"]))
     ins = sorted(in_ids, key=lambda i: (pl.at[i, "position"], -pl.at[i, "now_cost"]))
@@ -68,7 +70,9 @@ def _pair_moves(out_ids, in_ids, players: pd.DataFrame, xp: pd.DataFrame,
                       "out_id": int(o), "in_id": int(i),
                       "out_xpts": round(wsum(o), 2), "in_xpts": round(wsum(i), 2),
                       "gain": round(wsum(i) - wsum(o), 2),
-                      "price_out": float(pl.at[o, "now_cost"]) / 10, "price_in": float(pl.at[i, "now_cost"]) / 10})
+                      "sell_out": float((sell_price or {}).get(o, pl.at[o, "now_cost"])) / 10,
+                      "price_out_now": float(pl.at[o, "now_cost"]) / 10,
+                      "price_in": float(pl.at[i, "now_cost"]) / 10})
     return pairs
 
 
@@ -124,5 +128,12 @@ def plan_transfers(players: pd.DataFrame, xp: pd.DataFrame, xp_conservative: pd.
             reason = "No transfer clears the churn/hit threshold over the horizon -- roll the transfer."
     plan = TransferPlan(free_transfers=free_transfers, options=opts, chosen=chosen,
                         baseline_objective=base_val, reason=reason)
-    plan.pairs = _pair_moves(chosen.out, chosen.inn, players, xp, weights) if chosen.n_transfers else []
+    plan.pairs = (_pair_moves(chosen.out, chosen.inn, players, xp, weights, sell_price)
+                  if chosen.n_transfers else [])
+    now = players.set_index("id")["now_cost"]
+    plan.bank_before = int(bank)
+    plan.bank_after = int(budget - sum(int(sell_price[i]) if i in sell_price else int(now[i])
+                                        for i in chosen.squad))
+    if plan.bank_after < 0:        # cannot happen unless the optimiser is broken -- fail loudly
+        raise RuntimeError(f"Internal error: recommended squad is £{-plan.bank_after / 10:.1f}m over budget")
     return plan
