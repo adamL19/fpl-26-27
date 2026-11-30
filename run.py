@@ -35,6 +35,27 @@ def _md(df: pd.DataFrame) -> str:
         return df.to_string(index=False)
 
 
+STALE_HOURS = 6.0
+
+
+def data_age_hours(players: pd.DataFrame) -> float | None:
+    """Hours since the player table was last refreshed (None if unknown)."""
+    from datetime import datetime, timezone
+    try:
+        ts = pd.to_datetime(players["fetched_at"], utc=True).max()
+        return (datetime.now(timezone.utc) - ts.to_pydatetime()).total_seconds() / 3600
+    except Exception:
+        return None
+
+
+def stale_warning(players: pd.DataFrame) -> str | None:
+    age = data_age_hours(players)
+    if age is None or age < STALE_HOURS:
+        return None
+    return (f"Your data is {age:.0f} hours old. FPL changes prices every night, so selling and buying "
+            "prices below may be out of date -- run `python run.py refresh` (then `team`) first.")
+
+
 def cmd_refresh(a) -> None:
     from etl.fpl_api import FPLClient
     from etl.pipeline import refresh
@@ -70,9 +91,20 @@ def cmd_team(a) -> None:
         sq.chips_used = [{"name": c.split("@")[0], "event": int(c.split("@")[1])} for c in a.chips_used]
     sq.save(a.team_file)
     names = pl.set_index("id")["web_name"]
-    print(f"Saved {a.team_file}\n  squad: {', '.join(names[i] for i in sq.players)}")
-    print(f"  bank £{sq.bank/10:.1f}m | est. free transfers {sq.free_transfers} | "
-          f"chips used {sq.chips_used or 'none'}")
+    warn = stale_warning(pl)
+    if warn:
+        print("WARNING:", warn)
+    print(f"Saved {a.team_file}\n")
+    now = pl.set_index("id")["now_cost"]
+    rows = [{"player": names[i], "bought": f"{sq.buy_price.get(i, 0)/10:.1f}" + ("*" if i in sq.buy_assumed else ""),
+             "now": f"{int(now[i])/10:.1f}", "SELL": f"{sq.sell_price[i]/10:.1f}"} for i in sq.players]
+    print(_md(pd.DataFrame(rows)))
+    print(f"\n  bank £{sq.bank/10:.1f}m | selling value £{sum(sq.sell_price.values())/10:.1f}m | "
+          f"total budget £{sq.budget/10:.1f}m")
+    print(f"  est. free transfers {sq.free_transfers} | chips used {sq.chips_used or 'none'}")
+    print("  CHECK: the SELL column should match 'Selling price' on the FPL Transfers page, and bank "
+          "should match your bank.\n  If any differ, edit data/my_team.json (sell_price is in tenths of £m, "
+          "e.g. 57 = £5.7m) and re-run report.")
     for n in sq.notes:
         print("  note:", n)
     print("Edit the JSON if anything is off (e.g. transfers you've queued but not yet confirmed).")
@@ -108,7 +140,8 @@ def cmd_backtest(a) -> None:
 
 def cmd_report(a) -> None:
     from etl.my_team import chips_available
-    from model.analysis import (best_squad_from_scratch, load_context, squad_table, value_table)
+    from model.analysis import (best_squad_from_scratch, lineup_table, load_context, squad_table,
+                                value_table)
     from model.chips import compute_chip_gains
     from model.transfers import plan_transfers
 
@@ -118,6 +151,10 @@ def cmd_report(a) -> None:
     OUT.mkdir(exist_ok=True)
     pl = ctx.players.set_index("id")
     lines = [f"# FPL report -- next gameweek: GW{ctx.next_gw}\n"]
+    warn = stale_warning(ctx.players)
+    if warn:
+        print("WARNING:", warn)
+        lines.append(f"> **Warning:** {warn}\n")
 
     # 1. projections -------------------------------------------------------
     horizon = ctx.horizon_gws()
@@ -160,13 +197,22 @@ def cmd_report(a) -> None:
                      + "; ".join(f"set {s}: {', '.join(CHIP_LABEL[c] for c in sorted(v)) or 'none'}"
                                  for s, v in avail.items()) + "\n")
         print("Planning transfers ...")
+        buffer = int(round(a.buffer * 10))
         plan = plan_transfers(ctx.players, ctx.xp_all, ctx.xp_cons_all, ctx.weights(), sq.players,
-                              sq.sell_price, sq.bank, sq.free_transfers, ctx.params)
+                              sq.sell_price, sq.bank - buffer, sq.free_transfers, ctx.params)
         lines.append("### Transfer recommendation\n")
         lines.append(f"**{plan.reason}**\n")
         if plan.pairs:
-            lines.append(_md(pd.DataFrame(plan.pairs)[["out", "in", "price_out", "price_in",
+            lines.append(_md(pd.DataFrame(plan.pairs)[["out", "in", "sell_out", "price_in",
                                                        "out_xpts", "in_xpts", "gain"]]) + "\n")
+            spent = sum(p["price_in"] for p in plan.pairs); got = sum(p["sell_out"] for p in plan.pairs)
+            lines.append(f"**Budget check:** bank £{sq.bank/10:.1f}m + £{got:.1f}m from selling "
+                         f"(`sell_out`, your selling prices) - £{spent:.1f}m buying = "
+                         f"**£{(sq.bank/10 + got - spent):.1f}m left**"
+                         + (f" (the plan keeps a £{a.buffer:.1f}m safety buffer)" if buffer else "") + ". "
+                         "Please confirm the `sell_out` prices on the FPL Transfers page before "
+                         "relying on this -- if they differ, correct `sell_price` in data/my_team.json "
+                         "and re-run.\n")
         opt_rows = [{"transfers": o.n_transfers, "hits": o.hits, "horizon_pts": round(o.objective, 1),
                      "net_after_costs": round(o.net, 1),
                      "long_term_check": None if o.robust_net is None else round(o.robust_net, 1)}
@@ -175,6 +221,29 @@ def cmd_report(a) -> None:
         (OUT / "transfers.json").write_text(json.dumps(
             {"reason": plan.reason, "free_transfers": plan.free_transfers, "moves": plan.pairs,
              "options": opt_rows}, indent=2), encoding="utf-8")
+
+        # ---- your XI, bench and captain for the next gameweek, after the suggested transfers
+        gw = ctx.next_gw
+        lt, lu = lineup_table(ctx, plan.chosen.squad, gw)
+        _, lu_now = lineup_table(ctx, sq.players, gw)
+        lt.to_csv(OUT / "my_lineup.csv", index=False)
+        names = ctx.players.set_index("id")["web_name"]
+        pts = lu.xi_points + lu.captain_extra
+        pts_now = lu_now.xi_points + lu_now.captain_extra
+        lines.append(f"### Your lineup for GW{gw}"
+                     + (" (after the suggested transfers)" if plan.chosen.n_transfers
+                        else " (no transfers suggested, so this is your current squad)") + "\n")
+        compare = (f" ({pts_now:.1f} without the transfers)" if plan.chosen.n_transfers else "")
+        lines.append(f"Formation **{lu.formation}** | Captain **{names[lu.captain]}** | "
+                     f"Vice-captain **{names[lu.vice]}** | Expected points **{pts:.1f}**{compare}"
+                     f" | Bench expected {lu.bench_points:.1f}\n")
+        lines.append(_md(lt) + "\n")
+        flagged = lt[lt["availability"] != ""]
+        if len(flagged):
+            lines.append("Check team news before the deadline: " + "; ".join(
+                f"{r.player} ({r.availability})" for r in flagged.itertuples()) + ".\n")
+        lines.append(f"Based on GW{gw} projections only. The bench order is goalkeeper first, then outfield "
+                     "players by expected points. Re-run closer to the deadline if team news changes.\n")
 
         print("Planning chips (this solves a few dozen optimisation problems) ...")
         cg = compute_chip_gains(ctx.players, ctx.xp_all, sq.players, sq.sell_price, sq.bank,
@@ -239,6 +308,8 @@ def main(argv=None) -> None:
     p.add_argument("--free-transfers", type=int)
     p.add_argument("--bank", type=float)
     p.add_argument("--quick", action="store_true", help="faster, rougher chip scan")
+    p.add_argument("--buffer", type=float, default=0.0,
+                   help="£m of budget to hold back as a safety margin for transfers, e.g. 0.1")
     p.set_defaults(fn=cmd_report)
 
     p = sub.add_parser("backtest", help="check the model against held-out gameweeks")

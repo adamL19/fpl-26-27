@@ -1,3 +1,4 @@
+import json
 import math
 from dataclasses import replace
 
@@ -332,3 +333,143 @@ def test_report_survives_non_ascii_names_under_ascii_locale(conn, tmp_path):
     assert r.returncode == 0, r.stderr.decode("utf-8", "replace")[-800:]
     report = (root / "output" / "report.md").read_text(encoding="utf-8")
     assert "Šeško" in report or "Ødegaard" in report
+
+
+# ---------------------------------------------------------------- budget handling
+class _ClientWithPending:
+    """Wraps the fake API and adds a transfer already made for the upcoming gameweek."""
+    def __init__(self, fake, extra):
+        self._f, self._extra = fake, extra
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
+
+    def entry_transfers(self, entry_id):
+        return list(self._f.entry_transfers(entry_id)) + self._extra
+
+
+def test_pending_transfers_are_applied_to_squad_and_bank(fake, ctx):
+    squad = list(fake.my_squad)
+    out_id = squad[0]
+    in_id = next(i for i in ctx.players.id if i not in squad and
+                 ctx.players.set_index("id").at[i, "position"] == ctx.players.set_index("id").at[out_id, "position"])
+    pending = [{"element_in": int(in_id), "element_in_cost": 55, "element_out": int(out_id),
+                "element_out_cost": 50, "entry": fake.ENTRY_ID, "event": 12, "time": "2026-11-20T10:00:00Z"}]
+    base = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    sq = build_my_squad(_ClientWithPending(fake, pending), fake.ENTRY_ID, ctx.players, 11)
+    assert out_id not in sq.players and in_id in sq.players and len(sq.players) == 15
+    assert sq.bank == base.bank - 5                       # paid 5.5, received 5.0
+    assert sq.buy_price[in_id] == 55 and out_id not in sq.sell_price
+
+
+def test_free_hit_week_transfers_are_not_treated_as_pending(fake, ctx):
+    """A transfer recorded in a Free Hit week must be ignored, not applied to your real squad."""
+    fh = [{"element_in": 1, "element_in_cost": 45, "element_out": int(fake.my_squad[0]),
+           "element_out_cost": 45, "entry": fake.ENTRY_ID, "event": 12, "time": "x"}]
+    c = _ClientWithPending(fake, fh)
+    c.entry_history = lambda eid: {**fake.entry_history(eid),
+                                   "chips": fake.entry_history(eid)["chips"] + [{"name": "freehit", "event": 12, "time": "x"}]}
+    sq = build_my_squad(c, fake.ENTRY_ID, ctx.players, 11)
+    assert sorted(sq.players) == sorted(fake.my_squad)
+
+
+def test_recommendations_never_exceed_true_budget_with_price_changes(ctx, fake):
+    """Selling prices differ from current prices (profits are only half kept, falls in full)."""
+    rng = np.random.default_rng(3)
+    pl = ctx.players.set_index("id")
+    for trial in range(6):
+        sell = {}
+        for i in fake.my_squad:
+            now = int(pl.at[i, "now_cost"])
+            sell[i] = sell_price(now - int(rng.choice([-6, -3, 0, 4, 8, 12])), now)
+        bank = int(rng.choice([0, 2, 5]))
+        plan = plan_transfers(ctx.players, ctx.xp_all, ctx.xp_cons_all, ctx.weights(), fake.my_squad,
+                              sell, bank, 2, ctx.params)
+        budget = bank + sum(sell.values())
+        for o in plan.options:
+            cost = sum(sell[i] if i in sell else int(pl.at[i, "now_cost"]) for i in o.squad)
+            assert cost <= budget
+        assert plan.bank_after >= 0 and plan.bank_before == bank
+        for p in plan.pairs:                              # shows YOUR selling price, not today's price
+            assert p["sell_out"] == sell[p["out_id"]] / 10
+        if plan.pairs:
+            spent = sum(p["price_in"] for p in plan.pairs); got = sum(p["sell_out"] for p in plan.pairs)
+            assert bank / 10 + got - spent == pytest.approx(plan.bank_after / 10, abs=1e-6)
+
+
+def test_stale_data_warning(ctx):
+    import run
+    assert run.stale_warning(ctx.players) is None
+    old = ctx.players.assign(fetched_at="2020-01-01T00:00:00+00:00")
+    assert "hours old" in run.stale_warning(old)
+
+
+def test_team_command_prints_sell_prices(fake, conn, tmp_path, monkeypatch, capsys):
+    import etl.fpl_api, run
+    monkeypatch.setattr(etl.fpl_api, "FPLClient", lambda **kw: fake)
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    f = tmp_path / "t.json"
+    run.main(["--db", db, "team", "--entry-id", "1", "--team-file", str(f)])
+    out = capsys.readouterr().out
+    assert "SELL" in out and "bank" in out and "total budget" in out
+    loaded = MySquad.load(f)
+    assert loaded.buy_price and set(loaded.buy_price) == set(loaded.players)
+
+
+# ---------------------------------------------------------------- lineup section
+def test_lineup_table_is_a_legal_xi_with_bench_and_captains(ctx, fake):
+    from model.analysis import lineup_table
+    lt, lu = lineup_table(ctx, fake.my_squad)
+    pl = ctx.players.set_index("id")
+    xi = lt[lt.role == "Starting XI"]; bench = lt[lt.role.str.startswith("Bench")]
+    assert len(xi) == 11 and len(bench) == 4 and len(lt) == 15
+    assert list(bench.role) == ["Bench 1", "Bench 2", "Bench 3", "Bench 4"]
+    assert bench.iloc[0].pos == "GK"                         # spare keeper is first sub
+    counts = xi.pos.value_counts()
+    assert counts["GK"] == 1 and 3 <= counts["DEF"] <= 5 and 2 <= counts["MID"] <= 5 and 1 <= counts["FWD"] <= 3
+    assert sorted(lt.player) == sorted(pl.loc[fake.my_squad, "web_name"])       # exactly your 15
+    assert (xi.armband == "C").sum() == 1 and (xi.armband == "V").sum() == 1
+    cap = xi[xi.armband == "C"].xPts.iloc[0]; vice = xi[xi.armband == "V"].xPts.iloc[0]
+    assert cap == xi.xPts.max() and vice <= cap
+    assert list(xi.pos) == sorted(xi.pos, key=["GK", "DEF", "MID", "FWD"].index)    # shown GK -> FWD
+    # nobody on the bench would walk into the XI as a straight swap for a same-position starter
+    for _, b in bench.iterrows():
+        if b.pos != "GK":
+            assert b.xPts <= xi[xi.pos == b.pos].xPts.max() + 1e-9
+
+
+def test_lineup_table_shows_fixtures_blanks_doubles_and_injury_flags(ctx, fake):
+    from model.analysis import fixture_text, lineup_table
+    pl = ctx.players.set_index("id")
+    fx = ctx.fixtures.dropna(subset=["event"])
+    gw25 = set(fx[fx.event == 25].team_h) | set(fx[fx.event == 25].team_a)
+    blank_team = next(t for t in ctx.teams.id if t not in gw25)
+    assert fixture_text(ctx, int(blank_team), 25) == "no fixture"
+    double_team = next(t for t in ctx.teams.id
+                       if ((fx[fx.event == 30].team_h == t) | (fx[fx.event == 30].team_a == t)).sum() == 2)
+    assert fixture_text(ctx, int(double_team), 30).count("(") == 2
+    # an injured player in the squad is flagged in the table
+    hurt = pl[(pl.status.isin(["i", "d"]))].index[0]
+    squad = list(fake.my_squad)
+    same_pos = next(i for i in squad if pl.at[i, "position"] == pl.at[hurt, "position"])
+    squad[squad.index(same_pos)] = hurt
+    lt, _ = lineup_table(ctx, squad)
+    assert lt[lt.player == pl.at[hurt, "web_name"]].availability.iloc[0] != ""
+
+
+def test_lineup_uses_squad_after_transfers_in_the_report(fake, conn, ctx, tmp_path, monkeypatch):
+    import run
+    sq = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    team_file = tmp_path / "my_team.json"
+    sq.save(team_file)
+    monkeypatch.setattr(run, "OUT", tmp_path / "out")
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    run.main(["--db", db, "report", "--team-file", str(team_file), "--horizon", "4", "--quick"])
+    text = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "### Your lineup for GW12" in text and "Captain" in text and "Starting XI" in text and "Bench 4" in text
+    lineup = pd.read_csv(tmp_path / "out" / "my_lineup.csv")
+    chosen = json.loads((tmp_path / "out" / "transfers.json").read_text(encoding="utf-8"))
+    names = ctx.players.set_index("id")["web_name"]
+    assert len(lineup) == 15
+    for m in chosen["moves"]:                              # incoming players are in, outgoing are gone
+        assert m["in"] in set(lineup.player) and m["out"] not in set(lineup.player)

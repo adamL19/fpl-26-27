@@ -7,7 +7,7 @@ import pandas as pd
 
 from db.database import read_table
 from model.config import BUDGET_TENTHS, LAST_GW, POS_NAME, ModelParams
-from model.optimizer import SquadResult, choose_candidates, optimise_squad
+from model.optimizer import Lineup, SquadResult, best_lineup, choose_candidates, optimise_squad
 from model.projections import Projections, build_projections
 
 
@@ -101,6 +101,46 @@ def squad_table(ctx: Context, res: SquadResult, gw: int | None = None) -> pd.Dat
             "captain": "C" if pid == lu.captain else ("V" if pid == lu.vice else ""),
         })
     return pd.DataFrame(rows)
+
+
+def fixture_text(ctx: Context, team_id: int, gw: int) -> str:
+    """e.g. 'ARS (H)' or 'ARS (H), CHE (A)' for a double gameweek, 'no fixture' for a blank."""
+    fx = ctx.fixtures[ctx.fixtures["event"] == gw]
+    short = ctx.teams.set_index("id")["short_name"]
+    parts = [f"{short[int(r.team_a)]} (H)" for r in fx.itertuples() if int(r.team_h) == team_id]
+    parts += [f"{short[int(r.team_h)]} (A)" for r in fx.itertuples() if int(r.team_a) == team_id]
+    return ", ".join(parts) if parts else "no fixture"
+
+
+def _availability_flag(row) -> str:
+    if row["status"] == "a" and (pd.isna(row["chance_next"]) or row["chance_next"] >= 100):
+        return ""
+    chance = "" if pd.isna(row["chance_next"]) else f"{int(row['chance_next'])}% "
+    news = (row["news"] or "").strip()
+    news = news if len(news) <= 50 else news[:47] + "..."
+    return f"{chance}{news}".strip() or {"d": "doubtful", "i": "injured", "s": "suspended", "u": "unavailable"}.get(row["status"], "check")
+
+
+def lineup_table(ctx: Context, squad_ids: list[int], gw: int | None = None) -> tuple[pd.DataFrame, Lineup]:
+    """Best XI, bench order, captain and vice for one gameweek from a 15-man squad."""
+    gw = gw or ctx.next_gw
+    pl = ctx.players.set_index("id")
+    sq = ctx.players[ctx.players["id"].isin(squad_ids)][["id", "position"]]
+    xp = ctx.xp_all[gw].to_dict()
+    lu = best_lineup(sq, xp)
+    short = ctx.teams.set_index("id")["short_name"]
+    rows = []
+    for role, pid in [("Starting XI", i) for i in lu.xi] + [(f"Bench {n}", i) for n, i in enumerate(lu.bench, 1)]:
+        r = pl.loc[pid]
+        rows.append({"role": role, "pos": POS_NAME[int(r["position"])], "player": r["web_name"],
+                     "team": short[int(r["team_id"])], f"GW{gw} opponent": fixture_text(ctx, int(r["team_id"]), gw),
+                     "xPts": round(float(xp.get(pid, 0.0)), 2),
+                     "armband": "C" if pid == lu.captain else ("V" if pid == lu.vice else ""),
+                     "availability": _availability_flag(r)})
+    order = {"GK": 0, "DEF": 1, "MID": 2, "FWD": 3}
+    df = pd.DataFrame(rows)
+    xi = df[df["role"] == "Starting XI"].sort_values("pos", key=lambda s: s.map(order), kind="stable")
+    return pd.concat([xi, df[df["role"] != "Starting XI"]], ignore_index=True), lu
 
 
 def value_table(ctx: Context, min_avg_xmins: float = 45.0) -> pd.DataFrame:

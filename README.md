@@ -25,7 +25,8 @@ python -m pytest -q                                    #    run the test suite (
 ```
 
 Outputs land in `output/`: `report.md` (start here), `best_squad.csv`,
-`value_by_position.csv` (bang-for-buck), `projections.csv`, `transfers.json`, `chip_plan.csv`.
+`value_by_position.csv` (bang-for-buck), `projections.csv`, `transfers.json`, `chip_plan.csv`,
+`my_lineup.csv` (your starting XI, bench order and captain for the next gameweek, after the suggested transfers).
 
 ### About your team snapshot
 `run.py team` reads your public FPL data. Two things it **cannot** see, so check
@@ -35,6 +36,14 @@ Outputs land in `output/`: `report.md` (start here), `best_squad.csv`,
   `--free-transfers N`, bank with `--bank 0.5`, chips with `--chips-used wildcard@5 bboost@9`.
 
 Selling prices are rebuilt from your transfer history (half of any price rise, rounded down).
+
+**Always check the budget before making a transfer.** `run.py team` prints a table of what you
+bought each player for, today's price, and your estimated **SELL** price; the report's transfer
+table shows `sell_out` (your selling price, not today's price) and a budget check. Compare both with
+the FPL Transfers page. If a price differs, edit `sell_price` in `data/my_team.json` (tenths of £m,
+so `57` = £5.7m) and re-run `report`. Prices change nightly, so run `refresh` and then `team` right
+before you transfer; the program warns if your data is more than 6 hours old. To keep a safety
+margin, use `python run.py report --buffer 0.1`.
 
 ## How it works
 
