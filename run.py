@@ -83,6 +83,18 @@ def cmd_team(a) -> None:
     client = FPLClient(cache_dir=ROOT / "data" / "cache", cache_ttl=0)
     next_gw = find_next_gw(ev)
     sq = build_my_squad(client, a.entry_id, pl, max(next_gw - 1, 1))
+    if a.swap:
+        from etl.my_team import apply_manual_swaps
+        try:
+            swaps = []
+            for s in a.swap:
+                if "=" not in s:
+                    raise ValueError(f"--swap needs OUT=IN, e.g. --swap Saka=Palmer (got '{s}').")
+                o, i = s.split("=", 1)
+                swaps.append((o, i))
+            apply_manual_swaps(sq, pl, swaps)
+        except ValueError as exc:
+            raise SystemExit(f"Could not apply --swap: {exc}")
     if a.free_transfers is not None:
         sq.free_transfers = a.free_transfers
     if a.bank is not None:
@@ -138,11 +150,83 @@ def cmd_backtest(a) -> None:
     print("\nspearman: higher is better (rank agreement).  rmse: lower is better (points error per player).")
 
 
+def _chip_vs_transfer_note(recommended: list[str]) -> str:
+    if not recommended:
+        return ""
+    names = " and ".join(CHIP_LABEL[c] for c in recommended)
+    if "freehit" in recommended:
+        tail = ("Playing it means you make no normal transfers this week (they would be wasted, because "
+                "your squad reverts next week), and your free transfer is kept for later.")
+    else:
+        tail = ("If you play it, make your changes with the chip instead of the normal transfers below; "
+                "your free transfers are kept for later.")
+    return (f"> **The chip plan recommends playing {names} this gameweek.** The squad it would pick is "
+            f"shown under *Chip plan* further down. {tail}\n")
+
+
+def _chip_team_sections(ctx, sq, plan, gw, chips, cg, build_chip_team, recommended) -> list[str]:
+    from model.analysis import lineup_table
+    out: list[str] = []
+    pl = ctx.players.set_index("id")
+    short = ctx.teams.set_index("id")["short_name"]
+    names = pl["web_name"]
+    xp = ctx.xp_all
+    for chip in chips:
+        print(f"Building the {CHIP_LABEL[chip]} squad ...")
+        ct = build_chip_team(ctx.players, ctx.xp_all, sq.players, sq.sell_price, sq.bank,
+                             plan.chosen.squad, gw, chip, ctx.params)
+        lt, lu = lineup_table(ctx, ct.squad, gw)
+        lt.to_csv(OUT / ("freehit_team.csv" if chip == "freehit" else "wildcard_team.csv"), index=False)
+        tag = "" if chip in recommended else " (not recommended this week -- shown because you asked)"
+        out.append(f"#### {CHIP_LABEL[chip]} squad for GW{gw}{tag}\n")
+        if chip == "freehit":
+            out.append("A Free Hit lets you make unlimited changes for **one gameweek only**; your squad "
+                       "(and bank) then reverts to what you have now. This is the best single-week squad:\n")
+        else:
+            out.append("A Wildcard lets you make unlimited changes and the new squad is **kept**; "
+                       f"it is chosen for the next {len(ct.horizon_gws)} gameweeks (GW{ct.horizon_gws[0]}-"
+                       f"GW{ct.horizon_gws[-1]}), not just this one:\n")
+        gain = ct.xpts_new - ct.xpts_base
+        line = (f"Formation **{lu.formation}** | Captain **{names[lu.captain]}** | Vice **{names[lu.vice]}** | "
+                f"GW{gw} expected points **{ct.xpts_new:.1f}** vs {ct.xpts_base:.1f} without the chip "
+                f"(**{gain:+.1f}**)")
+        if chip == "wildcard":
+            line += f" | over GW{ct.horizon_gws[0]}-{ct.horizon_gws[-1]}: **{ct.horizon_new - ct.horizon_base:+.1f}** pts"
+        out.append(line + f" | squad cost £{ct.cost / 10:.1f}m, £{ct.bank_after / 10:.1f}m left in the bank\n")
+        out.append(_md(lt) + "\n")
+        moves = []
+        outs = sorted(ct.transfers_out, key=lambda i: (pl.at[i, "position"], -sq.sell_price.get(i, 0)))
+        ins = sorted(ct.transfers_in, key=lambda i: (pl.at[i, "position"], -pl.at[i, "now_cost"]))
+        wsum = lambda i: float(sum(xp.at[i, g] for g in ct.horizon_gws))
+        span = (f"GW{ct.horizon_gws[0]}" if len(ct.horizon_gws) == 1
+                else f"GW{ct.horizon_gws[0]}-{ct.horizon_gws[-1]}")
+        for o in outs:
+            moves.append({"change": "OUT", "pos": POS_NAME[int(pl.at[o, "position"])], "player": names[o],
+                          "team": short[int(pl.at[o, "team_id"])], "price": sq.sell_price[o] / 10,
+                          f"xPts {span}": round(wsum(o), 1)})
+        for i in ins:
+            moves.append({"change": "IN", "pos": POS_NAME[int(pl.at[i, "position"])], "player": names[i],
+                          "team": short[int(pl.at[i, "team_id"])], "price": pl.at[i, "now_cost"] / 10,
+                          f"xPts {span}": round(wsum(i), 1)})
+        kept = 15 - len(ct.transfers_in)
+        if moves:
+            out.append(f"Changes from your current squad ({len(ct.transfers_in)} players change, {kept} stay; "
+                       "OUT prices are your selling prices):\n\n" + _md(pd.DataFrame(moves)) + "\n")
+        else:
+            out.append("This squad is identical to your current one -- the chip would change nothing.\n")
+        flagged = lt[lt["availability"] != ""]
+        if len(flagged):
+            out.append("Check team news: " + "; ".join(f"{r.player} ({r.availability})" for r in flagged.itertuples()) + ".\n")
+    out.append("These squads come from the same projections as everything else, so check team news and "
+               "prices on the FPL site before you confirm a chip -- once played it can't be undone.\n")
+    return out
+
+
 def cmd_report(a) -> None:
     from etl.my_team import chips_available
     from model.analysis import (best_squad_from_scratch, lineup_table, load_context, squad_table,
                                 value_table)
-    from model.chips import compute_chip_gains
+    from model.chips import build_chip_team, compute_chip_gains
     from model.transfers import plan_transfers
 
     params = ModelParams(horizon=a.horizon)
@@ -200,6 +284,7 @@ def cmd_report(a) -> None:
         buffer = int(round(a.buffer * 10))
         plan = plan_transfers(ctx.players, ctx.xp_all, ctx.xp_cons_all, ctx.weights(), sq.players,
                               sq.sell_price, sq.bank - buffer, sq.free_transfers, ctx.params)
+        transfer_at = len(lines)
         lines.append("### Transfer recommendation\n")
         lines.append(f"**{plan.reason}**\n")
         if plan.pairs:
@@ -263,6 +348,23 @@ def cmd_report(a) -> None:
                          "re-run weekly as doubles/blanks are confirmed.\n")
         else:
             lines.append("No chips left to schedule.\n")
+        # ---- the squad a Free Hit / Wildcard would pick, when one is recommended for this gameweek
+        gw_now = ctx.next_gw
+        active_set = 1 if gw_now <= 19 else 2
+        now_chips = [k.split("@")[0] for k, g in cg.schedule.items()
+                     if g == gw_now and k.split("@")[0] in ("wildcard", "freehit")]
+        if a.chip_teams:
+            now_chips += [c for c in ("freehit", "wildcard")
+                          if c in avail.get(active_set, set()) and c not in now_chips]
+        if now_chips:
+            for line in _chip_team_sections(ctx, sq, plan, gw_now, now_chips, cg, build_chip_team,
+                                            recommended=[c for c in now_chips
+                                                         if any(k.startswith(c + "@") and g == gw_now
+                                                                for k, g in cg.schedule.items())]):
+                lines.append(line)
+            lines.insert(transfer_at, _chip_vs_transfer_note(
+                [c for c in now_chips if any(k.startswith(c + "@") and g == gw_now
+                                             for k, g in cg.schedule.items())]))
         top_gain = cg.table[["wildcard", "freehit", "bboost", "3xc"]].round(1)
         lines.append("Estimated gain by gameweek (pts):\n\n" + _md(top_gain.reset_index()) + "\n")
 
@@ -299,6 +401,10 @@ def main(argv=None) -> None:
     p.add_argument("--team-file", default=str(DEFAULT_TEAM))
     p.add_argument("--free-transfers", type=int)
     p.add_argument("--bank", type=float, help="in £m, e.g. 0.5")
+    p.add_argument("--swap", action="append", metavar="OUT=IN",
+                   help="a transfer you've made that FPL's public data doesn't show yet, by name or id, "
+                        "e.g. --swap Saka=Palmer (repeat for more). Only use it if the squad printed "
+                        "still has the OUT player.")
     p.add_argument("--chips-used", nargs="*", help="e.g. wildcard@5 bboost@9  (names: wildcard freehit bboost 3xc)")
     p.set_defaults(fn=cmd_team)
 
@@ -308,6 +414,9 @@ def main(argv=None) -> None:
     p.add_argument("--free-transfers", type=int)
     p.add_argument("--bank", type=float)
     p.add_argument("--quick", action="store_true", help="faster, rougher chip scan")
+    p.add_argument("--chip-teams", action="store_true",
+                   help="always show the Free Hit and Wildcard squads for this gameweek, "
+                        "not only when the plan says to play one now")
     p.add_argument("--buffer", type=float, default=0.0,
                    help="£m of budget to hold back as a safety margin for transfers, e.g. 0.1")
     p.set_defaults(fn=cmd_report)

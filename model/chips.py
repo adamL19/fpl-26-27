@@ -191,3 +191,55 @@ def _reassign_without(tbl, chips, banned_gw, banned_chip, lo=SECOND_HALF_FIRST_G
         if val > top[0]:
             top = (val, assign)
     return top
+
+
+# --------------------------------------------------------------------------
+# The actual squad a Wildcard / Free Hit would pick
+# --------------------------------------------------------------------------
+@dataclass
+class ChipTeam:
+    chip: str                    # "wildcard" or "freehit"
+    gw: int
+    squad: list[int]
+    transfers_out: list[int]     # in your current squad, not in the chip squad
+    transfers_in: list[int]
+    cost: int                    # tenths: kept players at your selling price, new ones at today's price
+    bank_after: int              # tenths, never negative
+    xpts_new: float              # this gameweek: XI + captain extra
+    xpts_base: float             # same, for the squad you'd otherwise field this week
+    horizon_new: float           # decay-weighted points over the chip's horizon (this GW only for a Free Hit)
+    horizon_base: float
+    horizon_gws: list[int]
+
+
+def build_chip_team(players: pd.DataFrame, xp_all: pd.DataFrame, squad_ids: list[int],
+                    sell_price: dict[int, int], bank: int, baseline_ids: list[int], gw: int,
+                    chip: str, params: ModelParams, time_limit: float = 30.0) -> ChipTeam:
+    """Best squad for a Free Hit (this gameweek only) or a Wildcard (decay-weighted over the next
+    WC_LOOKAHEAD gameweeks).  Same budget rule as a real chip: your current squad is valued at
+    selling prices plus the bank; anyone you keep costs his selling price, anyone new costs today's.
+    `baseline_ids` is the squad you'd field this week without the chip (after normal transfers)."""
+    if chip not in ("wildcard", "freehit"):
+        raise ValueError(f"build_chip_team handles wildcard and freehit, not {chip!r}")
+    budget = bank + sum(sell_price.values())
+    if chip == "freehit":
+        wts = {gw: 1.0}
+    else:
+        wts = {k: params.gw_decay ** (k - gw) for k in range(gw, min(gw + WC_LOOKAHEAD, LAST_GW + 1))}
+    cand = choose_candidates(players, xp_all, wts, keep=set(squad_ids) | set(baseline_ids))
+    res = optimise_squad(cand, xp_all, wts, budget=budget, bench_weight=params.bench_weight,
+                         current=squad_ids, sell_price=sell_price, time_limit=time_limit)
+    pos = players[["id", "position"]]
+
+    def week_pts(ids):
+        lu = best_lineup(pos[pos["id"].isin(ids)], xp_all[gw].to_dict())
+        return lu.xi_points + lu.captain_extra
+
+    return ChipTeam(
+        chip=chip, gw=gw, squad=sorted(res.squad),
+        transfers_out=sorted(res.transfers_out), transfers_in=sorted(res.transfers_in),
+        cost=int(res.cost), bank_after=int(budget - res.cost),
+        xpts_new=week_pts(res.squad), xpts_base=week_pts(baseline_ids),
+        horizon_new=squad_value(res.squad, players, xp_all, wts, params.bench_weight),
+        horizon_base=squad_value(baseline_ids, players, xp_all, wts, params.bench_weight),
+        horizon_gws=list(wts))

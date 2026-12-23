@@ -15,6 +15,7 @@ import json
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
+import unicodedata
 from datetime import datetime, timezone
 
 from model.config import FIRST_HALF_LAST_GW, MAX_BANKED_FT
@@ -99,16 +100,25 @@ def build_my_squad(client, entry_id: int, players_df, current_event: int) -> MyS
                  if chip_by_event.get(int(t["event"])) != "freehit"]
     transfers.sort(key=lambda t: (int(t["event"]), t.get("time", "")))
     pending = [t for t in transfers if int(t["event"]) > current_event]
+    n_applied = 0
     for t in pending:
         out_id, in_id = int(t["element_out"]), int(t["element_in"])
         if out_id in squad_ids and in_id not in squad_ids:
             squad_ids[squad_ids.index(out_id)] = in_id
             bank += int(t["element_out_cost"]) - int(t["element_in_cost"])
+            n_applied += 1
         else:
             notes.append(f"Skipped a pending transfer ({out_id} -> {in_id}) that doesn't match your squad.")
-    if pending:
-        notes.append(f"Applied {len(pending)} transfer(s) you've already made for GW{current_event + 1}; "
-                     "check the squad and bank below against the FPL site.")
+    names = players_df.set_index("id")["web_name"]
+    notes.append(f"Squad read from your GW{ev} team. {len(pending)} transfer(s) found on record for "
+                 f"GW{current_event + 1} or later" + (" (applied)." if pending else
+                 " -- if you have already made a transfer for the coming gameweek, FPL's public data "
+                 "isn't showing it; add it yourself with --swap (see the README)."))
+    recent = [t for t in transfers][-3:]
+    if recent:
+        notes.append("Latest transfers on record: " + "; ".join(
+            f"GW{int(t['event'])}: {names.get(int(t['element_out']), t['element_out'])} -> "
+            f"{names.get(int(t['element_in']), t['element_in'])}" for t in recent))
 
     # Rebuild buy prices from transfer history.
     last_buy: dict[int, int] = {}
@@ -130,12 +140,91 @@ def build_my_squad(client, entry_id: int, players_df, current_event: int) -> MyS
                      "bought at their start-of-season price -- marked * in the printout.")
 
     ft = estimate_free_transfers(history, chips, ev)
+    if n_applied:
+        # each transfer already made for the upcoming GW has used up one of those free transfers
+        ft = max(0, ft - n_applied)
+        notes.append(f"Free transfers left this week after the {n_applied} you've already made: {ft}.")
     notes.append("Free transfers are an estimate from your transfer history; "
                  "pass --free-transfers to override.")
     return MySquad(players=squad_ids, sell_price=sell, bank=bank, free_transfers=ft,
                    chips_used=[{"name": c["name"], "event": int(c["event"])} for c in chips],
                    entry_id=entry_id, notes=notes, buy_price=buy_price, buy_assumed=assumed,
                    built_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+
+_TRANSLIT = str.maketrans({"ø": "o", "Ø": "O", "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "æ": "ae",
+                           "Æ": "AE", "œ": "oe", "Œ": "OE", "ð": "d", "þ": "th", "ß": "ss"})
+
+
+def _norm(s: str) -> str:
+    s = str(s).translate(_TRANSLIT)
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).lower().strip()
+
+
+def resolve_player(ref: str, players_df) -> int:
+    """Player id from an id, or from a (case/accent-insensitive) name.  Raises ValueError if the
+    name matches nobody or more than one player, listing the candidates."""
+    ref = str(ref).strip()
+    if ref.isdigit() and int(ref) in set(players_df["id"]):
+        return int(ref)
+    key = _norm(ref)
+    web = players_df["web_name"].map(_norm)
+    hits = players_df[web == key]
+    if hits.empty:
+        sec = players_df["second_name"].map(_norm)
+        hits = players_df[(sec == key) | web.str.contains(key, regex=False) | sec.str.contains(key, regex=False)]
+    if len(hits) == 1:
+        return int(hits["id"].iloc[0])
+    if hits.empty:
+        raise ValueError(f"No player matches '{ref}'. Try `python run.py players --search {ref}`.")
+    cand = ", ".join(f"{r.web_name} (id {r.id}, team {r.team_id})" for r in hits.head(8).itertuples())
+    raise ValueError(f"'{ref}' matches several players: {cand}. Use the id number instead, e.g. --swap 123=456.")
+
+
+def apply_manual_swaps(sq: MySquad, players_df, swaps: list[tuple[str, str]]) -> list[str]:
+    """Apply transfers the public API doesn't show.  OUT is sold at your selling price, IN is bought
+    at today's price, the bank and free transfers update, and the final squad is validated.
+    Raises ValueError (nothing is changed) if anything is off."""
+    from model.config import MAX_PER_CLUB, POS_NAME, SQUAD_QUOTA
+    pl = players_df.set_index("id")
+    squad = list(sq.players); sell = dict(sq.sell_price); buy = dict(sq.buy_price)
+    assumed = list(sq.buy_assumed); bank = sq.bank; msgs = []
+    for out_ref, in_ref in swaps:
+        out_id, in_id = resolve_player(out_ref, players_df), resolve_player(in_ref, players_df)
+        if out_id not in squad:
+            raise ValueError(f"{pl.at[out_id, 'web_name']} is not in your squad, so he can't be sold. "
+                             "If you've already made this transfer and it shows up in the squad list, "
+                             "you don't need --swap for it.")
+        if in_id in squad:
+            raise ValueError(f"{pl.at[in_id, 'web_name']} is already in your squad.")
+        price_in = int(pl.at[in_id, "now_cost"])
+        bank += sell[out_id] - price_in
+        squad[squad.index(out_id)] = in_id
+        buy[in_id] = price_in; sell[in_id] = price_in
+        sell.pop(out_id); buy.pop(out_id, None)
+        if out_id in assumed:
+            assumed.remove(out_id)
+        msgs.append(f"{pl.at[out_id, 'web_name']} -> {pl.at[in_id, 'web_name']}")
+    if bank < 0:
+        raise ValueError(f"Those swaps would leave your bank at -£{-bank / 10:.1f}m. "
+                         "Check the names, or edit the squad file by hand.")
+    pos = pd_counts(pl, squad, "position"); clubs = pd_counts(pl, squad, "team_id")
+    for p, q in SQUAD_QUOTA.items():
+        if pos.get(p, 0) != q:
+            raise ValueError(f"After the swaps you'd have {pos.get(p, 0)} {POS_NAME[p]}s; a squad needs {q}.")
+    if max(clubs.values()) > MAX_PER_CLUB:
+        raise ValueError(f"After the swaps you'd have more than {MAX_PER_CLUB} players from one club.")
+    sq.players, sq.sell_price, sq.buy_price, sq.buy_assumed, sq.bank = squad, sell, buy, assumed, bank
+    sq.free_transfers = max(0, sq.free_transfers - len(swaps))
+    sq.notes.append("Manual swaps applied: " + "; ".join(msgs) + f". Free transfers left: {sq.free_transfers}.")
+    return msgs
+
+
+def pd_counts(pl, ids, col) -> dict:
+    out: dict = {}
+    for i in ids:
+        out[int(pl.at[i, col])] = out.get(int(pl.at[i, col]), 0) + 1
+    return out
 
 
 def chips_available(chips_used: list[dict], next_gw: int) -> dict[int, set[str]]:

@@ -473,3 +473,210 @@ def test_lineup_uses_squad_after_transfers_in_the_report(fake, conn, ctx, tmp_pa
     assert len(lineup) == 15
     for m in chosen["moves"]:                              # incoming players are in, outgoing are gone
         assert m["in"] in set(lineup.player) and m["out"] not in set(lineup.player)
+
+
+# ---------------------------------------------------------------- pending transfers, --swap, diagnostics
+def test_pending_transfers_use_up_free_transfers(fake, ctx):
+    squad = list(fake.my_squad); pos = ctx.players.set_index("id")["position"]
+    out_id = squad[0]
+    in_id = next(i for i in ctx.players.id if i not in squad and pos[i] == pos[out_id])
+    pending = [{"element_in": int(in_id), "element_in_cost": 45, "element_out": int(out_id),
+                "element_out_cost": 45, "entry": fake.ENTRY_ID, "event": 12, "time": "2026-12-01T10:00:00Z"}]
+    base = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    sq = build_my_squad(_ClientWithPending(fake, pending), fake.ENTRY_ID, ctx.players, 11)
+    assert sq.free_transfers == base.free_transfers - 1
+    assert any("1 transfer(s) found" in n and "applied" in n for n in sq.notes)
+    assert any("Free transfers left this week" in n for n in sq.notes)
+
+
+def test_notes_say_when_no_pending_transfer_is_visible(fake, ctx):
+    sq = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    text = " ".join(sq.notes)
+    assert "Squad read from your GW11 team" in text and "0 transfer(s) found" in text
+    assert "--swap" in text and "Latest transfers on record" in text
+
+
+def test_resolve_player_by_id_name_accents_and_ambiguity(ctx):
+    from etl.my_team import resolve_player
+    pl = ctx.players.copy()
+    assert resolve_player("37", pl) == 37 and resolve_player("p37", pl) == 37
+    pl.loc[pl.id == 1, "web_name"] = "Ødegaard"; pl.loc[pl.id == 2, "web_name"] = "Šeško"
+    assert resolve_player("odegaard", pl) == 1 and resolve_player("SESKO", pl) == 2
+    with pytest.raises(ValueError, match="matches several"):
+        resolve_player("P", pl)
+    with pytest.raises(ValueError, match="No player matches"):
+        resolve_player("Nobody Atall", pl)
+
+
+def _squad_for_swaps(fake, ctx):
+    sq = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    pos = ctx.players.set_index("id")["position"]; cost = ctx.players.set_index("id")["now_cost"]
+    out_id = sq.players[0]
+    in_id = next(i for i in ctx.players.id if i not in sq.players and pos[i] == pos[out_id]
+                 and cost[i] <= sq.sell_price[out_id] + sq.bank)
+    return sq, out_id, int(in_id)
+
+
+def test_manual_swap_updates_squad_bank_prices_and_free_transfers(fake, ctx):
+    from etl.my_team import apply_manual_swaps
+    sq, out_id, in_id = _squad_for_swaps(fake, ctx)
+    cost = ctx.players.set_index("id")["now_cost"]
+    bank0, ft0, sell_out = sq.bank, sq.free_transfers, sq.sell_price[out_id]
+    apply_manual_swaps(sq, ctx.players, [(str(out_id), f"P{in_id}")])
+    assert in_id in sq.players and out_id not in sq.players and len(sq.players) == 15
+    assert sq.bank == bank0 + sell_out - int(cost[in_id]) and sq.bank >= 0
+    assert sq.sell_price[in_id] == int(cost[in_id]) == sq.buy_price[in_id] and out_id not in sq.sell_price
+    assert sq.free_transfers == max(0, ft0 - 1) and any("Manual swaps" in n for n in sq.notes)
+
+
+def test_manual_swap_rejects_bad_input_and_changes_nothing(fake, ctx):
+    from copy import deepcopy
+    from etl.my_team import apply_manual_swaps
+    sq, out_id, in_id = _squad_for_swaps(fake, ctx)
+    pl = ctx.players.set_index("id")
+    before = deepcopy(sq)
+    outsider = next(i for i in ctx.players.id if i not in sq.players and i != in_id)
+    other_pos = int(ctx.players[(~ctx.players.id.isin(sq.players))
+                                & (ctx.players.position != pl.at[out_id, "position"])]
+                    .sort_values("now_cost").id.iloc[0])                  # cheapest, so money isn't the issue
+    pricey = int(ctx.players.sort_values("now_cost").id.iloc[-1])
+    cases = [
+        ([(str(outsider), str(in_id))], "not in your squad"),            # e.g. transfer already applied
+        ([(str(out_id), str(sq.players[1]))], "already in your squad"),
+        ([(str(out_id), str(other_pos))], "squad needs"),                 # would break 2/5/5/3
+        ([(str(out_id), str(pricey))], "bank"),                           # can't afford
+    ]
+    for swaps, msg in cases:
+        with pytest.raises(ValueError, match=msg):
+            apply_manual_swaps(sq, ctx.players, swaps)
+        assert sq == before                                               # atomic: nothing was changed
+
+
+def test_manual_swap_enforces_three_per_club(fake, ctx):
+    from etl.my_team import apply_manual_swaps
+    sq = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    sq.bank = 5000                                                        # money is not the issue here
+    pl = ctx.players.set_index("id")
+    club = int(pl.at[sq.players[0], "team_id"])
+    swaps, used = [], set(sq.players)
+    for pid in [i for i in sq.players if int(pl.at[i, "team_id"]) != club]:
+        cand = [i for i in ctx.players.id if i not in used and int(pl.at[i, "team_id"]) == club
+                and pl.at[i, "position"] == pl.at[pid, "position"]]
+        if cand:
+            swaps.append((str(pid), str(cand[0]))); used.add(cand[0])
+        if sum(int(pl.at[i, "team_id"]) == club for i in sq.players) + len(swaps) > 3:
+            break
+    with pytest.raises(ValueError, match="more than 3"):
+        apply_manual_swaps(sq, ctx.players, swaps)
+
+
+def test_team_command_swap_flag(fake, conn, ctx, tmp_path, monkeypatch, capsys):
+    import etl.fpl_api, run
+    monkeypatch.setattr(etl.fpl_api, "FPLClient", lambda **kw: fake)
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    sq, out_id, in_id = _squad_for_swaps(fake, ctx)
+    f = tmp_path / "t.json"
+    run.main(["--db", db, "team", "--entry-id", "1", "--team-file", str(f),
+              "--swap", f"P{out_id}=P{in_id}"])
+    loaded = MySquad.load(f)
+    assert in_id in loaded.players and out_id not in loaded.players
+    assert "Manual swaps applied" in capsys.readouterr().out
+    # selling someone who is no longer in the squad (e.g. the transfer is already included) is refused
+    with pytest.raises(SystemExit, match="not in your squad"):
+        run.main(["--db", db, "team", "--entry-id", "1", "--team-file", str(f),
+                  "--swap", f"P{out_id}=P{in_id}", "--swap", f"P{out_id}=P{in_id}"])
+    with pytest.raises(SystemExit, match="OUT=IN"):
+        run.main(["--db", db, "team", "--entry-id", "1", "--team-file", str(f), "--swap", "nonsense"])
+
+
+def test_inspect_team_script_runs(fake, monkeypatch, capsys):
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "inspect_team", Path(__file__).resolve().parents[1] / "scripts" / "inspect_team.py")
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "FPLClient", lambda **kw: fake)
+    assert mod.main(fake.ENTRY_ID) == 0
+    out = capsys.readouterr().out
+    assert "Current gameweek: 11" in out and "Most recent transfers" in out and "GW12 (next): OK" in out
+
+
+# ---------------------------------------------------------------- Free Hit / Wildcard squads
+def _chip_inputs(fake, ctx):
+    sq = build_my_squad(fake, fake.ENTRY_ID, ctx.players, 11)
+    return sq
+
+
+@pytest.mark.parametrize("chip", ["freehit", "wildcard"])
+def test_chip_team_is_legal_affordable_and_beats_current_squad(fake, ctx, chip):
+    from model.chips import build_chip_team
+    sq = _chip_inputs(fake, ctx)
+    ct = build_chip_team(ctx.players, ctx.xp_all, sq.players, sq.sell_price, sq.bank, sq.players,
+                         ctx.next_gw, chip, ctx.params)
+    _check_squad(ctx.players, ct.squad, budget=10 ** 6)
+    budget = sq.bank + sum(sq.sell_price.values())
+    pl = ctx.players.set_index("id")
+    cost = sum(sq.sell_price[i] if i in sq.sell_price else int(pl.at[i, "now_cost"]) for i in ct.squad)
+    assert cost <= budget and ct.cost == cost and ct.bank_after == budget - cost >= 0
+    assert set(ct.transfers_in) == set(ct.squad) - set(sq.players)
+    assert set(ct.transfers_out) == set(sq.players) - set(ct.squad)
+    assert ct.horizon_new >= ct.horizon_base - 1e-6                 # never worse than standing still
+    assert ct.xpts_new > ct.xpts_base                               # this squad is clearly weak, so it gains
+    assert ct.horizon_gws == ([ctx.next_gw] if chip == "freehit" else list(range(ctx.next_gw, ctx.next_gw + 6)))
+
+
+def test_free_hit_is_best_for_one_week_wildcard_for_several(fake, ctx):
+    from model.chips import build_chip_team
+    sq = _chip_inputs(fake, ctx)
+    kw = dict(players=ctx.players, xp_all=ctx.xp_all, squad_ids=sq.players, sell_price=sq.sell_price,
+              bank=sq.bank, baseline_ids=sq.players, gw=ctx.next_gw, params=ctx.params)
+    fh = build_chip_team(chip="freehit", **kw); wc = build_chip_team(chip="wildcard", **kw)
+    assert fh.xpts_new >= wc.xpts_new - 1e-6                         # Free Hit optimises this week alone
+    assert wc.horizon_new > 0
+
+
+def test_chip_team_rejects_other_chips(fake, ctx):
+    from model.chips import build_chip_team
+    sq = _chip_inputs(fake, ctx)
+    with pytest.raises(ValueError):
+        build_chip_team(ctx.players, ctx.xp_all, sq.players, sq.sell_price, sq.bank, sq.players,
+                        ctx.next_gw, "bboost", ctx.params)
+
+
+def _run_report(fake, conn, ctx, tmp_path, monkeypatch, extra=(), chips_used=None):
+    import run
+    sq = _chip_inputs(fake, ctx)
+    if chips_used is not None:
+        sq.chips_used = chips_used
+    team_file = tmp_path / "my_team.json"; sq.save(team_file)
+    monkeypatch.setattr(run, "OUT", tmp_path / "out")
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    run.main(["--db", db, "report", "--team-file", str(team_file), "--horizon", "4", "--quick", *extra])
+    return (tmp_path / "out" / "report.md").read_text(encoding="utf-8"), tmp_path / "out"
+
+
+def test_report_shows_wildcard_squad_when_recommended_this_week(fake, conn, ctx, tmp_path, monkeypatch):
+    # nothing used yet -> the huge GW12 wildcard gain (see earlier demo) makes it the pick for this week
+    text, out = _run_report(fake, conn, ctx, tmp_path, monkeypatch, chips_used=[])
+    assert "recommends playing" in text
+    assert "#### Wildcard squad for GW12" in text and "is **kept**" in text
+    assert "Changes from your current squad" in text and "| OUT" in text and "| IN" in text
+    assert (out / "wildcard_team.csv").exists()
+    wc = pd.read_csv(out / "wildcard_team.csv")
+    assert len(wc) == 15 and (wc.role == "Starting XI").sum() == 11
+    assert text.index("recommends playing") < text.index("### Transfer recommendation")   # warned up front
+
+
+def test_report_shows_free_hit_squad_with_revert_explanation(fake, conn, ctx, tmp_path, monkeypatch):
+    text, out = _run_report(fake, conn, ctx, tmp_path, monkeypatch, extra=["--chip-teams"],
+                            chips_used=[{"name": "wildcard", "event": 5}, {"name": "bboost", "event": 9}])
+    assert "#### Free Hit squad for GW12" in text and "one gameweek only" in text and "reverts" in text
+    assert (out / "freehit_team.csv").exists()
+
+
+def test_report_without_flag_and_no_chip_now_has_no_chip_squads(fake, conn, ctx, tmp_path, monkeypatch):
+    # only a Triple Captain left: nothing to rebuild, so no squad sections
+    used = [{"name": c, "event": 3 + i} for i, c in enumerate(["wildcard", "freehit", "bboost"])]
+    text, out = _run_report(fake, conn, ctx, tmp_path, monkeypatch, chips_used=used)
+    assert "squad for GW12" not in text and "recommends playing" not in text
+    assert not (out / "wildcard_team.csv").exists() and not (out / "freehit_team.csv").exists()

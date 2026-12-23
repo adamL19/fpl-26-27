@@ -28,6 +28,15 @@ Outputs land in `output/`: `report.md` (start here), `best_squad.csv`,
 `value_by_position.csv` (bang-for-buck), `projections.csv`, `transfers.json`, `chip_plan.csv`,
 `my_lineup.csv` (your starting XI, bench order and captain for the next gameweek, after the suggested transfers).
 
+### Free Hit and Wildcard squads
+When the chip plan says to play a **Free Hit** or **Wildcard in the current gameweek**, the report shows
+the squad it would pick: formation, captain, bench, the expected points against your squad without the
+chip, and a list of who goes out and who comes in (with your selling prices). A Free Hit squad is the best
+single-week team and your squad reverts afterwards; a Wildcard squad is kept, so it is chosen for the
+next six gameweeks. A note above the transfer recommendation tells you to use the chip instead of normal
+transfers. The squads are also saved as `output/freehit_team.csv` and `output/wildcard_team.csv`.
+To see both squads even when no chip is recommended this week, run `python run.py report --chip-teams`.
+
 ### About your team snapshot
 `run.py team` reads your public FPL data. Two things it **cannot** see, so check
 `data/my_team.json` and edit it if needed:
@@ -36,6 +45,19 @@ Outputs land in `output/`: `report.md` (start here), `best_squad.csv`,
   `--free-transfers N`, bank with `--bank 0.5`, chips with `--chips-used wildcard@5 bboost@9`.
 
 Selling prices are rebuilt from your transfer history (half of any price rise, rounded down).
+
+**If you've already made a transfer this week**, run `python run.py team --entry-id N` and check the
+squad it prints. The notes under the table say how many transfers FPL's public data shows for the coming
+gameweek, and your free transfers are reduced for each one. If your squad still contains a player you've
+already sold, FPL isn't showing the transfer yet; add it yourself:
+```
+python run.py team --entry-id N --swap Saka=Palmer          # names, or player ids from `run.py players --search`
+python run.py team --entry-id N --swap 123=456 --swap 78=90  # repeat for more than one
+```
+Only use `--swap` if the printed squad still has the player you sold (it refuses otherwise). It sells
+at your selling price, buys at today's price, updates your bank and free transfers, and checks the
+squad is still legal. To see exactly what FPL returns for your account, run
+`python scripts/inspect_team.py N`.
 
 **Always check the budget before making a transfer.** `run.py team` prints a table of what you
 bought each player for, today's price, and your estimated **SELL** price; the report's transfer
